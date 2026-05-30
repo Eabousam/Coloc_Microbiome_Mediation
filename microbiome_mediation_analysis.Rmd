@@ -5,312 +5,1038 @@ date: "2026-04-06"
 ---
 # Eslam Abousamra
 
-# Libraries
-```{r, message=FALSE, warning=FALSE}
-library(curatedMetagenomicData)
-library(phyloseq)
-library(multimedia)
-library(ggplot2)
-library(ggraph)
-
-```
-
-
-
-
-
-
+# Microbiome Metabolome relationship among colorectal cancer Patients
 
 ```{r}
-# Convert outcome to 0/1 (no=0, yes=1)
-mediation_df$outcome_binary <- ifelse(mediation_df$outcome == "yes", 1, 0)
-
-# Treatment as factor (reference level can be the most common or control)
-mediation_df$treatment <- as.factor(mediation_df$treatment)
-
-
-# clean up the columns remove the species: and use sp. since ":" cause errors
-colnames(mediation_df) <- gsub("UniRef90_", "sp.", colnames(mediation_df))
-colnames(mediation_df) <- make.names(colnames(mediation_df))
-
-
-# Step 1: Create the mediation data object
-mediation_obj <- mediation_data(
-  mediation_df,
-  outcome = "outcome_binary",    # column name for outcome
-  treatment = "treatment",       # column name for treatment
-  mediator = starts_with("sp.") # all columns that start with "species:"
-)
-
-# Step 2: Fit the models
-model <- multimedia(
-  mediation_obj,
-  outcome_estimator = glmnet_model(family = "binomial", lambda = 0.1)
-) |> estimate(mediation_obj)
-
-model <- estimate(model, mediation_obj)
-
-
-# Step 2: Calculate the indirect effects with specific treatment contrasts
-# Assuming "ipilimumab;nivolumab" is your reference (t1) and "pembrolizumab" is the alternative (t2)
-indirect_overall(model, mediation_obj, t1 = 4, t2 = 2)
-print(indirect_results)
-# View the results
-summary(results)
-
-# Calculate direct effects
-direct_effect(model, mediation_obj, t1 = 4, t2 = 2)
-print(direct_results)
-indirect_pathwise(model, mediation_obj)
-
-
-```
-
-
-# Bootstrap Confidence Intervals for Effects
-
-```{r}
-library(ggplot2)
-library(ggdist)       # For stat_slabinterval()
-library(patchwork)    # For arranging plots side-by-side
-
-# --- Bootstrap Inference (as you did earlier) ---
-# Assuming you have a fitted model object 'model' and mediation_data 'mediation_obj'
-fs <- list(direct = direct_effect, indirect = indirect_overall)
-inference <- bootstrap(model, mediation_obj, fs, B = 100)  # Use B=1000 for final analysis
-
-# --- Prepare data for plotting (top 20 effects by absolute median) ---
-# Indirect effects
-filtered_indirect <- inference$indirect %>%
-  effect_summary() %>%
-  group_by(outcome) %>%
-  summarise(indirect_effect = median(indirect_effect)) %>%
-  slice_max(abs(indirect_effect), n = 20) %>%
-  pull(outcome)
-
-p_indirect <- inference$indirect %>%
-  filter(outcome %in% filtered_indirect) %>%
-  ggplot(aes(x = indirect_effect, y = reorder(outcome, indirect_effect, median))) +
-  geom_vline(xintercept = 0, linetype = "dashed") +
-  stat_slabinterval(.width = c(0.66, 0.95)) +   # 66% and 95% intervals
-  labs(x = "Indirect Effect", y = "Mediator / Outcome")
-
-# Direct effects (similar process)
-filtered_direct <- inference$direct %>%
-  effect_summary() %>%
-  group_by(outcome) %>%
-  summarise(direct_effect = median(direct_effect)) %>%
-  slice_max(abs(direct_effect), n = 20) %>%
-  pull(outcome)
-
-p_direct <- inference$direct %>%
-  filter(outcome %in% filtered_direct) %>%
-  ggplot(aes(x = direct_effect, y = reorder(outcome, direct_effect, median))) +
-  geom_vline(xintercept = 0, linetype = "dashed") +
-  stat_slabinterval(.width = c(0.66, 0.95)) +
-  labs(x = "Direct Effect", y = "Mediator / Outcome")
-
-# Combine plots side by side
-p_direct | p_indirect
-```
-
-
-
-# Microbiome Composition and Metabolite Abundance
-
-```{r}
-# --- Get the strongest indirect effects ---
-# This code is adapted from the 'lasso_mediators_plot' chunk in IBD.Rmd
-indirect_sorted <- indirect_pathwise(model, mediation_obj) %>%
-  effect_summary() %>%
-  arrange(desc(abs(indirect_effect)))
-
-# Plot the top mediators using the package's built-in function
-plot_mediators(indirect_sorted, mediation_obj, treatment = "treatment", n_panels = 6)
-```
-
-
-# Real and Synthetic Null Relative Abundances
-
-```{r}
-# --- Create null models by removing specific edges ---
-# Remove direct effects (T->Y)
-model_no_direct <- model |> nullify("T->Y") |> estimate(mediation_obj)
-
-# Remove indirect effects (M->Y)
-model_no_indirect <- model |> nullify("M->Y") |> estimate(mediation_obj)
-
-# --- Generate synthetic samples from each model ---
-profile <- setup_profile(model, treatments(mediation_obj), treatments(mediation_obj))
-
-samples_real <- outcomes(mediation_obj)
-samples_full <- outcomes(sample(model, profile = profile))
-samples_no_direct <- outcomes(sample(model_no_direct, profile = profile))
-samples_no_indirect <- outcomes(sample(model_no_indirect, profile = profile))
-
-# --- Combine and reshape for plotting ---
-combined_samples <- list(
-  "Original Data" = samples_real,
-  "Full Model" = samples_full,
-  "No Direct Effect" = samples_no_direct,
-  "No Indirect Effect" = samples_no_indirect
-) %>%
-  bind_rows(.id = "source") %>%
-  mutate(treatment = rep(treatments(mediation_obj)$treatment, 4)) %>%
-  pivot_longer(colnames(outcomes(mediation_obj)), names_to = "taxon")
-
-# --- Create the boxplot (using log-transformed values) ---
-# Select a subset of taxa for clarity (e.g., top 20 most abundant)
-taxa_order <- combined_samples %>%
-  group_by(taxon) %>%
-  summarise(median_abund = median(value, na.rm = TRUE)) %>%
-  arrange(desc(median_abund)) %>%
-  slice_head(n = 20) %>%
-  pull(taxon)
-
-combined_samples %>%
-  filter(taxon %in% taxa_order) %>%
-  ggplot(aes(x = log(value), y = taxon, fill = treatment)) +
-  geom_boxplot(size = 0.4, outlier.size = 0.8) +
-  facet_wrap(~source, ncol = 2) +
-  labs(x = "log(Relative Abundance)", y = "Taxon", fill = "Treatment") +
-  theme_bw()
-```
-
-
-
-
-###
-
-```{R}
-# Load required packages
 library(curatedMetagenomicData)
 library(TreeSummarizedExperiment)
 library(multimedia)
 library(dplyr)
+library(readxl)
+library(compositions) # for compos transformation
+library(ggplot2)
+library(glue)
+library(tidyverse)
+library(patchwork)
+library(flextable)
+library(gtsummary) 
+```
 
-# -------------------------------------------------------------------
-# Download Yachida et al. 2019 colorectal cancer microbiome dataset
-# -------------------------------------------------------------------
+
+
+# Read in the Data
+```{r}
+
+# Download Yachida 2019 dataset from curated metagenomics
 colorectal_data <- curatedMetagenomicData(
     "YachidaS_2019",
     dryrun = FALSE,
     rownames = "short"
 )
 
-# Extract relative abundances, pathway abundances, and clinical metadata
-rel_abund_se   <- colorectal_data[["2021-10-14.YachidaS_2019.relative_abundance"]]
-pathway_se     <- colorectal_data[["2021-10-14.YachidaS_2019.pathway_abundance"]]
+# Extract rel abundance data and metadata
+rel_abund_se    <- colorectal_data[["2021-10-14.YachidaS_2019.relative_abundance"]]
 clinical_metadata <- as.data.frame(colData(rel_abund_se))
-class(pathway_se)
-# -------------------------------------------------------------------
-# 1. Select microbial mediators (Yachida's key taxa)
-# -------------------------------------------------------------------
-# The species we care about (names as they appear in the paper)
-yachida_taxa <- c(
-    "Fusobacterium nucleatum",
-    "Lancefieldella parvula",
-    "Schaalia odontolytica",
-    "Bilophila wadsworthia"
+
+```
+
+# Mediation
+
+## Prepare Mediator/Exposure
+```{r}
+# Filter to disease groups of interest (same samples as before)
+keep_samples  <- clinical_metadata$disease %in% c("healthy", "CRC", "adenoma")
+
+# We use the AJCC staging information; adjust column name if needed
+stage_vec <- clinical_metadata$ajcc[keep_samples]   
+disease_vec <- clinical_metadata$disease[keep_samples]
+
+treatment_vec <- dplyr::case_when(
+    disease_vec == "healthy"                                           ~ "Healthy",
+    disease_vec == "adenoma"                                           ~ "Adenoma",
+    disease_vec == "CRC" & stage_vec %in% c("0", "i")                  ~ "CRC_early",
+    disease_vec == "CRC" & stage_vec %in% c("ii", "iii", "iv")         ~ "CRC_advanced",
+    TRUE                                                               ~ "Other"
 )
 
-# Rownames in the TreeSE include "species:" prefixes, so we match the endings
-patterns <- paste0(yachida_taxa, "$")
-found_idx <- unique(unlist(lapply(patterns, function(p) grep(p, rownames(rel_abund_se)))))
-found_taxa <- rownames(rel_abund_se)[found_idx]
+# Healthy as ref
+treatment_vec <- factor(treatment_vec,
+                        levels = c("Healthy", "Adenoma", "CRC_early",
+                                   "CRC_advanced"))
 
-# Subset and transpose to get a samples × taxa data frame
-mediator_df <- as.data.frame(t(assay(rel_abund_se)[found_taxa, ]))
-# Clean up column names (remove "species:" prefix)
-colnames(mediator_df) <- make.names(gsub("^species:", "", found_taxa))
+# check the distribution
+table(treatment_vec)
+```
 
-# -------------------------------------------------------------------
-# 2. Select outcome pathways (amino acid and bile acid metabolism)
-# -------------------------------------------------------------------
-pathway_matrix <- assay(pathway_se)
 
-# Remove species‑stratified pathway rows (those containing "|")
-unstratified <- pathway_matrix[!grepl("\\|", rownames(pathway_matrix)), ]
+```{r}
+# Filter taxa by prevalence (present in >20% of samples)
+abund_all  <- assay(rel_abund_se)[, keep_samples]
+prevalence <- rowMeans(abund_all > 0, na.rm = TRUE)
+abund_filtered <- abund_all[prevalence > 0.2, ]
 
-# Keep pathways related to amino acids or bile acids
-pathway_keep <- grep(
-    "amino|bile|BCAA|phenylalanine|tryptophan|tyrosine|valine|leucine|isoleucine",
-    rownames(unstratified),
-    ignore.case = TRUE,
-    value = TRUE
+# Force‑include the Yachida key taxa using their exact rownames
+yachida_rownames <- c(
+    "species:Fusobacterium nucleatum",
+    "species:Lancefieldella parvula",
+    "species:Schaalia odontolytica",
+    "species:Bilophila wadsworthia"
+)
+yachida_present <- intersect(yachida_rownames, rownames(abund_all))
+abund_filtered <- abund_all[union(rownames(abund_filtered), yachida_present), ]
+
+# Apply CLR transformation
+mediator_df <- as.data.frame(t(as.matrix(abund_filtered)))
+mediator_df <- as.data.frame(clr(mediator_df + 1e-6))
+colnames(mediator_df) <- make.names(colnames(mediator_df))
+
+# Confirm all four are present
+yachida_taxa <- make.names(yachida_rownames)
+yachida_taxa %in% colnames(mediator_df)   # should now be all TRUE 
+# can't find pravulum??
+
+```
+
+
+## Prep Confounder
+```{r}
+pretreat_df <- clinical_metadata[
+    rownames(clinical_metadata) %in% rownames(mediator_df),
+    c("age", "BMI", "gender", "brinkman_index", "alcohol_numeric")
+]
+pretreat_df <- pretreat_df[rownames(mediator_df), ]  # reorder to match
+
+```
+
+
+
+## Prepare Outcome and Data
+
+
+```{r}
+## Prepare Outcome
+# Load supplementary metabolite table
+# has to be loaded separately as the one in curatedMetagenomics is inferred from the data, not the original values
+metabol_raw <- readxl::read_xlsx("Yachida Table S13.xlsx")
+
+# Transpose: samples as rows, metabolites as columns
+metabol_mat <- as.data.frame(t(metabol_raw[, -1]))
+colnames(metabol_mat) <- make.names(metabol_raw[[1]])
+metabol_mat$numeric_id <- rownames(metabol_mat)
+
+# Link numeric IDs to SAMD identifiers
+sample_map <- data.frame(
+    SAMD_id    = rownames(clinical_metadata),
+    numeric_id = gsub("sub_", "", clinical_metadata$subject_id)
 )
 
-# If none match, fall back to all unstratified pathways (ensures the analysis runs)
-if (length(pathway_keep) == 0) {
-    warning("No amino/bile acid pathways found; using all unstratified pathways.")
-    pathway_keep <- rownames(unstratified)
-}
+metabol_full <- merge(sample_map, metabol_mat, by = "numeric_id")
+metabol_cols <- setdiff(names(metabol_full), c("numeric_id", "SAMD_id"))
 
-# Transpose and clean column names
-pathway_subset <- as.data.frame(t(pathway_matrix[pathway_keep, ]))
-colnames(pathway_subset) <- make.names(colnames(pathway_subset))
-
-# -------------------------------------------------------------------
-# 3. Filter to CRC vs healthy samples only
-# -------------------------------------------------------------------
-keep_samples <- clinical_metadata$disease %in% c("healthy", "CRC")
-treatment_vec <- factor(
-    clinical_metadata$disease[keep_samples],
-    levels = c("healthy", "CRC")
+# Convert to numeric first, before any transformation
+metabol_full[metabol_cols] <- lapply(
+    metabol_full[metabol_cols], 
+    function(x) as.numeric(as.character(x))
 )
 
-mediator_df   <- mediator_df[keep_samples, , drop = FALSE]
-pathway_subset <- pathway_subset[keep_samples, , drop = FALSE]
+# CE-TOFMS below-detection values are 0 — treat as missing
+# Keep only metabolites detected in >60% of samples
+raw_mat     <- as.matrix(metabol_full[, metabol_cols])
+detect_rate <- colMeans(raw_mat > 0, na.rm = TRUE)
 
-# Remove outcome columns that have zero variance (constant across samples)
-pathway_vars <- apply(pathway_subset, 2, var, na.rm = TRUE)
-pathway_subset <- pathway_subset[, pathway_vars > 0, drop = FALSE]
+cat("Metabolites with >60% detection:", sum(detect_rate > 0.6), 
+    "of", ncol(raw_mat), "\n")
 
-# -------------------------------------------------------------------
-# 4. Build the mediation data object
-# -------------------------------------------------------------------
-mediation_df <- cbind(treatment = treatment_vec, mediator_df, pathway_subset)
+metabol_full <- metabol_full[, c("numeric_id", "SAMD_id", 
+                                  metabol_cols[detect_rate > 0.6])]
+
+# log(1+x) transform on filtered metabolites
+kept_cols <- setdiff(names(metabol_full), c("numeric_id", "SAMD_id"))
+metabol_full[kept_cols] <- lapply(metabol_full[kept_cols], log1p)
+
+rownames(metabol_full) <- metabol_full$SAMD_id
+metabol_full[, c("SAMD_id", "numeric_id")] <- NULL
+
+# Align to mediator samples and drop remaining zero-variance metabolites
+metabol_kept <- metabol_full[rownames(mediator_df), ]
+outcome_df   <- as.data.frame(lapply(metabol_kept,
+                              function(x) as.numeric(as.character(x))))
+rownames(outcome_df) <- rownames(mediator_df)
+outcome_df   <- outcome_df[, apply(outcome_df, 2, var, na.rm = TRUE) > 0]
+
+# Verify
+cat("Final outcomes:", ncol(outcome_df), "\n")
+range(outcome_df, na.rm = TRUE)
+
+```
+
+
+## Final Data
+
+```{r}
+# final data
+mediation_df <- cbind(treatment = treatment_vec, mediator_df, outcome_df)
+
+# saveRDS(mediation_df, "yachida_mediation_ready.rds")
+
+```
+
+# Table 1
+
+```{r}
+# TABLE 1 – Covariates by disease stage
+
+
+table1_data <- data.frame(
+    treatment = treatment_vec,
+    age = pretreat_df$age,
+    bmi = pretreat_df$BMI,
+    gender = pretreat_df$gender,
+    brinkman = pretreat_df$brinkman_index,
+    alcohol = pretreat_df$alcohol_numeric
+)
+
+# Build the table 
+tbl1 <- table1_data %>%
+    tbl_summary(
+        by = treatment,
+        statistic = list(
+            all_continuous() ~ "{mean} ({sd})",
+            all_categorical() ~ "{n} ({p}%)"
+        ),
+        digits = list(
+            age ~ 0, 
+            bmi ~ 1, 
+            brinkman ~ 0, 
+            alcohol ~ 1
+        ),
+        label = list(
+            age ~ "Age, years",
+            bmi ~ "Body mass index, kg/m²",
+            gender ~ "Gender",
+            brinkman ~ "Brinkman smoking index, cigarette-years",
+            alcohol ~ "Alcohol intake, g/day"
+        ),
+        missing = "no"
+    ) %>%
+    add_p() %>%                                 
+    add_overall() %>%
+    modify_header(label = "**Characteristic**") %>%
+    bold_labels() %>%
+    modify_footnote(
+        all_stat_cols() ~ "Mean (SD) for continuous; n (%) for categorical"
+    ) %>%
+    modify_caption("**Table 1. Participant characteristics by disease stage**")
+
+# make into flextable
+
+tbl1 %>%
+    as_flex_table() %>%
+    font(fontname = "Times New Roman", part = "all") %>%
+    fontsize(size = 10, part = "all") %>%
+    bold(part = "header") %>%
+    align(align = "center", part = "header") %>%
+    align(j = 1, align = "left", part = "body") %>%
+    padding(padding.top = 2, padding.bottom = 2, part = "all") %>%
+    set_table_properties(width = 1, layout = "autofit") %>%
+  save_as_docx(path = "Table1_participant_characteristics.docx")
+
+    
+```
+
+
+# Mediation Analysis 
+
+```{r}
+# Re‑create the mediation object
+mediator_names <- colnames(mediator_df) 
+outcome_names  <- colnames(outcome_df)    # metabolite columns
+
 
 mediation_obj <- mediation_data(
-    rel_abund_se,
+    mediation_df,
     treatments = "treatment",
-    mediators  = all_of(colnames(mediator_df)),
-    outcomes   = all_of(colnames(pathway_subset))
+    mediators  = dplyr::all_of(mediator_names),
+    outcomes   = dplyr::all_of(outcome_names)
 )
-
-
-
-# -------------------------------------------------------------------
-# 5. Fit the mediation model using random forest for outcomes
-# -------------------------------------------------------------------
+# add baseline confounders
+pretreatments(mediation_obj) <- pretreat_df
+# Lasso model
+# Note: we can also try random forest or other models by changing the outcome_estimator argument, but we'll use a simple model here just so it runs quickly
 model <- multimedia(
     mediation_obj,
-    outcome_estimator = rf_model()   # captures non‑linear relationships
+    # try random forest
+    outcome_estimator = rf_model()
 ) |>
     estimate(mediation_obj)
 
-# -------------------------------------------------------------------
-# 6. Estimate effects (contrast: healthy → CRC)
-# -------------------------------------------------------------------
-indirect_overall(model, mediation_obj, t1 = 1, t2 = 2)
-direct_effect(model, mediation_obj, t1 = 1, t2 = 2)
-indirect_pathwise(model, mediation_obj, t1 = 1, t2 = 2)
 
-# Optional: quick check of mean abundances by group
-mediation_df %>%
-    group_by(treatment) %>%
-    summarise(across(all_of(colnames(mediator_df)), mean))
+# ---- 4. Fit lnm + RF model ----
+#---- 4. Fit model: RF mediators + LASSO outcomes ----
+model <- multimedia(
+    mediation_obj,
+    mediation_estimator = rf_model(num.trees = 50),   # RF for each taxon
+    outcome_estimator   = glmnet_model(lambda = 0.1)  # LASSO for outcomes
+) |> estimate(mediation_obj)
+
 
 ```
 
 
-# Bootstrap Confidence Intervals
+# Exploratory analysis: is there variance to explain
+
+
+Prior to fitting the mediation model, we conducted an exploratory analysis of the fecal metabolite space to assess whether sufficient outcome variance existed to support mediation decomposition. Using multidimensional scaling (MDS) on z-scored metabolite profiles
+
+
 ```{r}
-boot_results <- bootstrap(
-    model, mediation_obj,
-    B = 1000,
-    effects = list(indirect_overall, direct_effect)
+
+table(treatments(mediation_obj)$treatment)
+
+# MDS of fecal metabolite profiles – with stage‑specific treatment
+
+# Extract metabolite matrix from the mediation object
+outcome_mat <- as.matrix(outcomes(mediation_obj))
+
+# Remove metabolites that are all zero in >80% of samples (too sparse for MDS)
+zero_frac <- colMeans(outcome_mat == 0, na.rm = TRUE)
+outcome_filt <- outcome_mat[, zero_frac < 0.8, drop = FALSE]
+
+# Standardize (z‑score) so high‑abundance metabolites don't dominate distances
+outcome_scaled <- scale(outcome_filt)
+outcome_scaled[is.na(outcome_scaled)] <- 0
+
+# Compute MDS
+mds <- cmdscale(dist(outcome_scaled), eig = TRUE, k = 2)
+
+# Percentage variance explained helper
+pct_var <- function(x, k) round(100 * x[k] / sum(x), 2)
+
+# Build coordinate data frame – the treatment factor already contains the stage info
+coords <- data.frame(
+    X1        = mds$points[, 1],
+    X2        = mds$points[, 2],
+    treatment = treatments(mediation_obj)$treatment   # "Healthy","Adenoma","CRC_early","CRC_advanced","CRC_unknown"
+) |>
+    mutate(
+        stage = factor(treatment, levels = c("Healthy", "Adenoma", "CRC_early", 
+                                             "CRC_advanced", "CRC_unknown"))
+    )
+
+# Plot with stage‑specific colors
+ggplot(coords, aes(x = X1, y = X2, colour = stage, fill = stage)) +
+    geom_point(alpha = 0.6, size = 2.2) +
+    stat_ellipse(geom = "polygon", alpha = 0.12, linewidth = 0.8) +
+    scale_colour_manual(
+        values = c(
+            "Healthy"        = "#2166ac",
+            "Adenoma"        = "#92c5de",
+            "CRC_early"      = "#f4a582",    # light orange-red
+            "CRC_advanced"   = "#b2182b",    # strong red
+            "CRC_unknown"    = "grey50"
+        )
+    ) +
+    scale_fill_manual(
+        values = c(
+            "Healthy"        = "#2166ac",
+            "Adenoma"        = "#92c5de",
+            "CRC_early"      = "#f4a582",
+            "CRC_advanced"   = "#b2182b",
+            "CRC_unknown"    = "grey50"
+        )
+    ) +
+    labs(
+        x        = glue("MDS1 [{pct_var(mds$eig, 1)}%]"),
+        y        = glue("MDS2 [{pct_var(mds$eig, 2)}%]"),
+        colour   = "Disease Stage",
+        fill     = "Disease Stage",
+        title    = "Faecal metabolite profiles diverge with CRC progression",
+        subtitle = "MDS on z-scored log(1+x) metabolite abundances"
+    ) +
+    theme_bw(base_size = 12) +
+    theme(
+        plot.title       = element_text(face = "bold", size = 14),
+        plot.subtitle    = element_text(size = 10, color = "grey40"),
+        legend.position  = "right",
+        axis.title       = element_text(size = 11)
+    )
+```
+
+
+
+# Direct Effect
+
+## plot the top abundance of top affected metabolites across the groups
+
+```{r}
+
+# t1 = baseline (Healthy), t2 = comparison
+
+# In multimedia, direct_effect uses (profile1 - profile2) where profile1 has 
+# direct treatment = t1, profile2 has direct treatment = t2, with mediators held 
+# at their observed values. A positive direct effect means the metabolite is 
+# HIGHER under t1 (Healthy) than under t2, i.e., disease decreases metabolite.
+
+# Get estimated effects
+direct <- list(
+    Adenoma_vs_Healthy  = direct_effect(model, mediation_obj, t1 = 1, t2 = 2),
+    CRC_early_vs_Healthy = direct_effect(model, mediation_obj, t1 = 1, t2 = 3),
+    CRC_advanced_vs_Healthy = direct_effect(model, mediation_obj, t1 = 1, t2 = 4)
+) |>
+    map_dfr(effect_summary, .id = "contrast")
+
+indirect <- list(
+    Adenoma_vs_Healthy  = indirect_overall(model, mediation_obj, t1 = 1, t2 = 2),
+    CRC_early_vs_Healthy = indirect_overall(model, mediation_obj, t1 = 1, t2 = 3),
+    CRC_advanced_vs_Healthy = indirect_overall(model, mediation_obj, t1 = 1, t2 = 4)
+) |>
+    map_dfr(effect_summary, .id = "contrast")
+
+
+# Top 20 metabolites by absolute direct effect 
+vis_direct <- direct |>
+    slice_max(abs(direct_effect), n = 20) |>
+    pull(outcome) |> unique()
+
+Fig3_metabol_direct = mediation_df |>
+    select(all_of(vis_direct), treatment) |>
+    pivot_longer(-treatment, names_to = "feature") |>
+    mutate(feature = fct_reorder(feature, value, .fun = median, .desc = TRUE)) |>
+    ggplot(aes(x = value, y = feature, fill = treatment)) +
+    geom_boxplot(outlier.size = 0.5) +
+    scale_fill_manual(values = stage_colors, name = "Group") +
+    labs(x = "log(1 + intensity)", y = NULL) +
+    theme_bw(base_size = 10) +
+    theme(legend.position = "bottom",
+          panel.grid.major.y = element_blank())
+
+ggsave(
+  filename = "Fig3_metabol_direct.png",
+  plot = Fig3_metabol_direct,
+  width = 9,
+  height = 8,
+  dpi = 300
 )
 ```
+
+```{r}
+# Top 20 metabolites by absolute indirect effect
+vis_indirect <- indirect |>
+    slice_max(abs(indirect_effect), n = 20) |>
+    pull(outcome) |> unique()
+
+Fig3_metabol_indirect = mediation_df |>
+    select(all_of(vis_indirect), treatment) |>
+    pivot_longer(-treatment, names_to = "feature") |>
+    mutate(feature = fct_reorder(feature, value, .fun = median, .desc = TRUE)) |>
+    ggplot(aes(x = value, y = feature, fill = treatment)) +
+    geom_boxplot(outlier.size = 0.5) +
+    scale_fill_manual(values = stage_colors, name = "Group") +
+    labs(x = "log(1 + intensity)", y = NULL) +
+    theme_bw(base_size = 10) +
+    theme(legend.position = "bottom",
+          panel.grid.major.y = element_blank())
+
+# Display
+Fig3_metabol_indirect
+
+ggsave(
+  filename = "Fig3_metabol_indirect.png",
+  plot = Fig3_metabol_indirect,
+  width = 9,
+  height = 8,
+  dpi = 300
+)
+```
+
+
+
+### Overall Effect Table
+```{r}
+
+top10_direct <- direct |> slice_max(abs(direct_effect), n = 30) |> select(outcome, direct_effect, contrast)
+top10_indirect <- indirect |> slice_max(abs(indirect_effect), n = 30) |> select(outcome, indirect_effect, contrast)
+
+# Display as a nicely formatted table
+library(knitr)
+kable(top10_direct, caption = "Top 10 Direct Effects (CRC vs healthy)", digits = 3)
+kable(top10_indirect, caption = "Top 10 Indirect Effects (CRC vs healthy)", digits = 3)
+
+```
+
+## Fig: Overall Effect
+```{r}
+
+# top 15 direct/indirect per contrast
+# ---- 1. Prepare combined data ----
+dir_long  <- direct  %>% mutate(type = "Direct",   effect = direct_effect)
+ind_long  <- indirect %>% mutate(type = "Indirect", effect = indirect_effect)
+
+# ---- 2. Build a plot for each contrast & type ----
+contrasts <- c("Adenoma_vs_Healthy", "CRC_early_vs_Healthy", "CRC_advanced_vs_Healthy")
+plots <- list()
+
+for (contr in contrasts) {
+  for (typ in c("Direct", "Indirect")) {
+    # pick correct table
+    df <- if (typ == "Direct") dir_long else ind_long
+    
+    # top 15 for this contrast
+    top_df <- df %>%
+      filter(contrast == contr) %>%
+      slice_max(abs(effect), n = 15) %>%
+      mutate(
+        outcome   = fct_reorder(outcome, effect),
+        direction = ifelse(effect > 0,
+                           "Higher in Healthy (↓ in disease)",
+                           "Higher in disease (↑ in disease)")
+      )
+    
+    # build plot
+    p <- ggplot(top_df, aes(x = effect, y = outcome, colour = effect > 0)) +
+      geom_vline(xintercept = 0, linetype = "dashed", colour = "grey60") +
+      geom_segment(aes(xend = 0, yend = outcome), linewidth = 1) +
+      geom_point(size = 3) +
+      scale_colour_manual(
+        values = c("TRUE" = "#2166ac", "FALSE" = "#b2182b"),
+        labels = c("TRUE" = "Higher in Healthy", "FALSE" = "Higher in disease"),
+        name = NULL
+      ) +
+      labs(
+        x = "Effect (Healthy − disease)",
+        y = NULL,
+        title = paste(contr, "-", typ)
+      ) +
+      theme_bw(base_size = 10) +
+      theme(
+        legend.position = "bottom",
+        panel.grid.major.y = element_blank()
+      )
+    
+    # store with a meaningful name
+    name <- gsub("_vs_Healthy", "", contr) %>% paste0("_", tolower(typ))
+    plots[[name]] <- p
+  }
+}
+
+# ---- 3. View individual plots (optional) ----
+# plots[["Adenoma_direct"]]
+# plots[["Adenoma_indirect"]]
+# plots[["CRC_early_direct"]]
+# plots[["CRC_early_indirect"]]
+# plots[["CRC_advanced_direct"]]
+# plots[["CRC_advanced_indirect"]]
+
+# ---- 4. Arrange all 6 in a 3x2 grid ----
+
+wrap_plots(plots, ncol = 2, byrow = TRUE) +
+  plot_annotation(
+    title = "Direct and Indirest Effects for Each Contrasts",
+  ) &
+  theme(legend.position = "bottom")
+```
+
+
+# Final Indirect pairwise not overall
+
+```{r}
+# ============================================================================
+# PATHWISE INDIRECT EFFECTS — multiple contrasts against Healthy
+# ============================================================================
+
+# t1 = 1 (Healthy), t2 = 2 (Adenoma), 3 (CRC_early), 4 (CRC_advanced)
+pathwise_adenoma <- indirect_pathwise(model, mediation_obj, t1 = 1, t2 = 2) |>
+    as.data.frame() |>
+    mutate(contrast = "Adenoma_vs_Healthy")
+
+pathwise_early <- indirect_pathwise(model, mediation_obj, t1 = 1, t2 = 3) |>
+    as.data.frame() |>
+    mutate(contrast = "CRC_early_vs_Healthy")
+
+pathwise_advanced <- indirect_pathwise(model, mediation_obj, t1 = 1, t2 = 4) |>
+    as.data.frame() |>
+    mutate(contrast = "CRC_advanced_vs_Healthy")
+
+# Combine all contrasts into one data frame
+all_pathwise <- bind_rows(pathwise_adenoma, pathwise_early, pathwise_advanced)
+grep("Fusobacterium", unique(all_pathwise$mediator), value = TRUE)
+grep("Fusobacterium", colnames(mediator_df), value = TRUE)
+
+
+```
+
+
+```{r}
+# ---- plot_mediators for Fuso nucleatum → glycocholate & taurocholate ----
+
+# 1. Filter to the two specific pairs (keep the row with the largest absolute effect)
+fuso_pairs <- all_pathwise %>%
+    filter(mediator == "species.Fusobacterium.nucleatum",
+           outcome %in% c("C01921_Glycocholate", "C05122_Taurocholate")) %>%
+    group_by(mediator, outcome) %>%
+    slice_max(abs(indirect_effect), n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    arrange(desc(abs(indirect_effect)))
+
+# 2. Call plot_mediators – shows scatterplots with regression lines by treatment
+plot_mediators(fuso_pairs, mediation_obj, nrow = 2)
+```
+
+
+
+# MDS of microbiome compositions
+
+
+
+```{r}
+
+# 1. Summarize each metabolite: keep the contrast with largest absolute effect
+best_direct <- direct %>%
+  group_by(outcome) %>%
+  slice_max(abs(direct_effect), n = 3) %>%
+  ungroup() %>%
+  rename(effect = direct_effect) %>%
+  mutate(type = "direct")
+
+best_indirect <- indirect %>%
+  group_by(outcome) %>%
+  slice_max(abs(indirect_effect), n = 3) %>%
+  ungroup() %>%
+  rename(effect = indirect_effect) %>%
+  mutate(type = "indirect")
+
+# 2. Classify each metabolite: if max |indirect| > max |direct| → "indirect", else "direct"
+metab_class <- full_join(
+  best_direct %>% select(outcome, direct_eff = effect),
+  best_indirect %>% select(outcome, indirect_eff = effect),
+  by = "outcome"
+) %>%
+  mutate(
+    across(c(direct_eff, indirect_eff), ~ ifelse(is.na(.), 0, .)),
+    dominant = ifelse(abs(indirect_eff) > abs(direct_eff), "indirect", "direct")
+  )
+
+# 3. Pick top 5 metabolites for each type (by the size of their dominant effect)
+top_direct_metabs <- metab_class %>%
+  filter(dominant == "direct") %>%
+  slice_max(abs(direct_eff), n = 5) %>%
+  pull(outcome)
+
+top_indirect_metabs <- metab_class %>%
+  filter(dominant == "indirect") %>%
+  slice_max(abs(indirect_eff), n = 5) %>%
+  pull(outcome)
+
+# Combine and create a top_effects table
+top_effects <- bind_rows(
+  data.frame(outcome = top_direct_metabs, type = "direct"),
+  data.frame(outcome = top_indirect_metabs, type = "indirect")
+)
+
+vis_outcomes <- top_effects$outcome
+
+# 4. Compute MDS on all samples
+library(glue)
+m <- as.matrix(mediators(mediation_obj))
+m <- apply(m, 2, function(x) { x[is.na(x)] <- median(x, na.rm = TRUE); x })
+
+mds <- cmdscale(dist(m), eig = TRUE, k = 2)
+pct_var <- function(x, k) round(100 * x[k] / sum(x), 2)
+
+# 5. Build coordinate data
+coords <- data.frame(mds$points) %>%
+  setNames(c("X1", "X2")) %>%
+  bind_cols(treatments(mediation_obj)) %>%
+  bind_cols(outcomes(mediation_obj)[, vis_outcomes, drop = FALSE]) %>%
+  pivot_longer(
+    cols = all_of(vis_outcomes),
+    names_to = "outcome",
+    values_to = "abundance"
+  ) %>%
+  left_join(top_effects, by = "outcome") %>%
+  group_by(outcome) %>%
+  mutate(
+    abundance_quantile = as.integer(as.factor(cut(abundance, 10))) / 10
+  ) %>%
+  ungroup()
+
+# 6. Plot – facet by type and outcome
+ggplot(coords) +
+  geom_point(aes(x = X1, y = X2, colour = treatment, size = abundance_quantile),
+             alpha = 0.7) +
+  scale_size_area(max_size = 2, breaks = c(0.25, 0.5, 0.75),
+                  name = "Metabolite\nabundance\nquantile") +
+  scale_colour_brewer(palette = "Set1", name = "Group") +
+  labs(
+    x = glue("MDS1 [{pct_var(mds$eig, 1)}%]"),
+    y = glue("MDS2 [{pct_var(mds$eig, 2)}%]"),
+    title = "Global microbiome structure with top direct & indirect metabolites",
+    subtitle = "Selection based on largest absolute overall effect (across all contrasts)"
+  ) +
+  facet_wrap(~ type + outcome, scales = "free", ncol = 5) +
+  theme_bw(base_size = 11) +
+  theme(
+    strip.text = element_text(size = 8),
+    legend.position = "right",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+
+* This shows that a global view aggregating all the microbes, we don't see overall seperation, this indicates that the separation is driven by specific microbes, which is consistent with the mediation results showing only a few significant mediators. 
+
+
+
+
+
+# Top pathwise indirect effects
+
+```{r}
+# FIGURE 4 – Top pathwise indirect effects (unique pairs)
+
+library(dplyr)
+library(ggplot2)
+library(forcats)
+
+# 1. For each unique mediator-outcome pair, keep the row with the largest absolute effect
+top_unique <- all_pathwise %>%
+  group_by(mediator, outcome) %>%
+  slice_max(abs(indirect_effect), n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  slice_max(abs(indirect_effect), n = 15) %>%
+  mutate(
+    pair_label = paste0(
+      gsub("^species\\.", "", mediator) %>% gsub("\\.", " ", .),
+      " → ",
+      outcome
+    ),
+    pair_label = fct_reorder(pair_label, indirect_effect, .fun = max)
+  )
+
+# 2. Plot
+tp_pathwise = ggplot(top_unique, aes(x = indirect_effect, y = pair_label, colour = contrast)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey60") +
+  geom_segment(aes(xend = 0, yend = pair_label), linewidth = 1.2) +
+  geom_point(size = 3) +
+  scale_colour_manual(
+    values = c("Adenoma_vs_Healthy"      = "#92c5de",
+               "CRC_early_vs_Healthy"    = "#f4a582",
+               "CRC_advanced_vs_Healthy" = "#b2182b"),
+    name = "Contrast"
+  ) +
+  labs(
+    x = "Pathwise indirect effect (Healthy − disease)",
+    y = NULL#,
+    #title = "Strongest individual microbe-metabolite mediation pairs",
+    #subtitle = "Top 15 unique pathwise indirect effects across all contrasts"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.major.y = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+ggsave(
+  filename = "Fig4_metabol_pathwise.png",
+  plot = tp_pathwise,
+  width = 9,
+  height = 8,
+  dpi = 300
+)
+
+```
+
+
+# Synthetic controls
+
+```{r}
+# ---- Nullify direct effects and compare real vs fitted vs altered samples ----
+# Create a temporary mediation object WITHOUT pretreatments
+mediation_obj_noX <- mediation_data(
+    cbind(
+        treatment = treatments(mediation_obj)$treatment,
+        mediators(mediation_obj),
+        outcomes(mediation_obj)
+    ),
+    treatments = "treatment",
+    mediators  = all_of(colnames(mediators(mediation_obj))),
+    outcomes   = all_of(colnames(outcomes(mediation_obj)))
+)
+
+# Fit a corresponding model (same lambda, no pretreatments)
+model_noX <- multimedia(
+    mediation_obj_noX,
+    outcome_estimator = glmnet_model(lambda = 0.1)
+) |> estimate(mediation_obj_noX)
+
+# Nullify the direct (M → Y) edges
+altered <- model_noX |>
+    nullify("M->Y") |>
+    estimate(mediation_obj_noX)
+
+# Sample at original treatment assignments
+profile <- setup_profile(model_noX,
+                         treatments(mediation_obj_noX),
+                         treatments(mediation_obj_noX))
+
+samples <- list(
+    real    = outcomes(mediation_obj_noX),
+    fitted  = outcomes(sample(model_noX, profile = profile)),
+    altered = outcomes(sample(altered, profile = profile))
+) |>
+    bind_rows(.id = "source") |>
+    bind_cols(treatment = rep(treatments(mediation_obj_noX)$treatment, 3)) |>
+    pivot_longer(cols = all_of(colnames(outcomes(mediation_obj_noX))),
+                 names_to = "metabolite", values_to = "value") |>
+    mutate(metabolite = factor(metabolite,
+                               levels = unique(colnames(outcomes(mediation_obj_noX)))))
+
+# Visualise for the most diverging metabs
+top_metabs <- indirect %>%
+    slice_max(abs(indirect_effect), n = 15) %>%
+    pull(outcome) %>%
+    unique()
+
+
+synth_control_indirect = ggplot(filter(samples, metabolite %in% top_metabs)) +
+    geom_boxplot(aes(value, metabolite, fill = treatment)) +
+    facet_wrap(~ source) +
+  xlim(-10,20)+
+    labs(x = "log(1 + intensity)", y = NULL,
+         title = "Real vs fitted vs altered (M→Y nullified) metabolite distributions") +
+    theme_bw(base_size = 10) +
+    theme(legend.position = "bottom")
+
+ggsave(
+  filename = "Fig5_indir_synth_control.png",
+  plot = synth_control_indirect,
+  width = 9,
+  height = 8,
+  dpi = 300
+)
+
+```
+
+
+```{r}
+# ---- Nullify direct effects and compare real vs fitted vs altered samples ----
+# Create a temporary mediation object 
+mediation_obj_noX <- mediation_data(
+    cbind(
+        treatment = treatments(mediation_obj)$treatment,
+        mediators(mediation_obj),
+        outcomes(mediation_obj)
+    ),
+    treatments = "treatment",
+    mediators  = all_of(colnames(mediators(mediation_obj))),
+    outcomes   = all_of(colnames(outcomes(mediation_obj)))
+)
+
+# Fit a corresponding model (same lambda, no pretreatments)
+model_noX <- multimedia(
+    mediation_obj_noX,
+    outcome_estimator = glmnet_model(lambda = 0.1)
+) |> estimate(mediation_obj_noX)
+
+# Nullify the direct (T → Y) edges
+altered <- model_noX |>
+    nullify("T->Y") |>
+    estimate(mediation_obj_noX)
+
+# Sample at original treatment assignments
+profile <- setup_profile(model_noX,
+                         treatments(mediation_obj_noX),
+                         treatments(mediation_obj_noX))
+
+samples <- list(
+    real    = outcomes(mediation_obj_noX),
+    fitted  = outcomes(sample(model_noX, profile = profile)),
+    altered = outcomes(sample(altered, profile = profile))
+) |>
+    bind_rows(.id = "source") |>
+    bind_cols(treatment = rep(treatments(mediation_obj_noX)$treatment, 3)) |>
+    pivot_longer(cols = all_of(colnames(outcomes(mediation_obj_noX))),
+                 names_to = "metabolite", values_to = "value") |>
+    mutate(metabolite = factor(metabolite,
+                               levels = unique(colnames(outcomes(mediation_obj_noX)))))
+
+# Visualise for highest dir eff
+top_metabs <- direct %>%
+    slice_max(abs(direct_effect), n = 15) %>%
+    pull(outcome) %>%
+    unique()
+
+x = data.frame(top_metabs)
+
+synth_control_direct = ggplot(filter(samples, metabolite %in% top_metabs)) +
+    geom_boxplot(aes(value, metabolite, fill = treatment)) +
+    facet_wrap(~ source) +
+  xlim(-10,20)+
+    labs(x = "log(1 + intensity)", y = NULL,
+         title = "Real vs fitted vs altered (T→Y nullified) metabolite distributions") +
+    theme_bw(base_size = 10) +
+    theme(legend.position = "bottom")
+
+ggsave(
+  filename = "Fig5_dir_synth_control.png",
+  plot = synth_control_direct,
+  width = 9,
+  height = 8,
+  dpi = 300
+)
+
+
+```
+
+
+
+
+
+# Bootstrapping
+
+```{r}
+# ============================================================================
+# Bootstrap inference — Healthy vs. advanced
+# ============================================================================
+fs_boot <- list(
+    direct   = function(m, d) direct_effect(m, d, t1 = 1, t2 = 4),
+    indirect = function(m, d) indirect_overall(m, d, t1 = 1, t2 = 4)
+)
+
+# bootstrap
+inference <- bootstrap(
+    model,                         
+    mediation_obj,                
+    fs_boot,
+    B = 50                         
+)
+
+# Save
+# saveRDS(inference, "yachida_bootstrap_CRC_early.rds")
+
+# ---- 3. Extract and plot top indirect effects ----
+filter_outcomes_indirect <- inference$indirect |>
+    effect_summary() |>
+    group_by(outcome) |>
+    summarise(indirect_effect = median(indirect_effect, na.rm = TRUE), .groups = "drop") |>
+    slice_max(abs(indirect_effect), n = 20) |>
+    pull(outcome)
+
+p1 <- inference$indirect |>
+    filter(outcome %in% filter_outcomes_indirect) |>
+    ggplot() +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+    stat_slabinterval(
+        aes(indirect_effect, reorder(outcome, indirect_effect, median)),
+        .width = c(0.66, 0.95),
+        fill = "#2166ac", alpha = 0.7
+    ) +
+    labs(
+        x = "Indirect Effect (Healthy vs. Advanced)",
+        y = "Metabolite",
+        title = "Top 20 indirect effects"
+    ) +
+    theme_bw(base_size = 11)
+
+filter_outcomes_direct <- inference$direct |>
+    effect_summary() |>
+    group_by(outcome) |>
+    summarise(direct_effect = median(direct_effect, na.rm = TRUE), .groups = "drop") |>
+    slice_max(abs(direct_effect), n = 20) |>
+    pull(outcome)
+
+p2 <- inference$direct |>
+    filter(outcome %in% filter_outcomes_direct) |>
+    ggplot() +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+    stat_slabinterval(
+        aes(direct_effect, reorder(outcome, direct_effect, median)),
+        .width = c(0.66, 0.95),
+        fill = "#b2182b", alpha = 0.7
+    ) +
+    labs(
+        x = "Direct Effect (Healthy vs. CRC Advanced)",
+        y = "Metabolite",
+        title = "Top 20 direct effects"
+    ) +
+    theme_bw(base_size = 11)
+
+bootstrap_eff = p1 + p2 
+
+# + plot_annotation(
+#    title = "Bootstrap inference for mediation effects",
+#    subtitle = "Healthy vs. Advanced CRC: all metabolites, B = 50"
+#)
+
+ggsave(
+  filename = "Fig5_bootstrap.png",
+  plot = bootstrap_eff,
+  width = 11,
+  height = 8,
+  dpi = 300
+)
+```
+
+
+# Sensitivty
+
+```{r}
+
+# SENSITIVITY ANALYSIS – pathwise indirect effects to unmeasured confounding
+# Build a mediation object and model WITHOUT confounders cuz of an error w packaage
+mediation_obj_noX <- mediation_data(
+    cbind(treatment = treatments(mediation_obj)$treatment,
+          mediators(mediation_obj),
+          outcomes(mediation_obj)),
+    treatments = "treatment",
+    mediators  = all_of(colnames(mediators(mediation_obj))),
+    outcomes   = all_of(colnames(outcomes(mediation_obj)))
+)
+
+model_noX <- multimedia(mediation_obj_noX,
+                        outcome_estimator = glmnet_model(lambda = 0.1)) |>
+    estimate(mediation_obj_noX)
+
+
+#define paths
+confound_ix <- data.frame(
+    mediator = c( "species.Fusobacterium.nucleatum",
+        "species.Fusobacterium.nucleatum",
+        "species.Parvimonas.micra"),
+    outcome = c(
+         "C01921_Glycocholate",     # Fuso -> glycocholate
+        "C05122_Taurocholate",     # Fuso -> taurocholate
+        "C00042_Succinate" 
+    )
+)
+# define confounding rho
+rho_seq <- seq(-0.5, 0.5, length.out = 10)
+
+sensitivity_path <- sensitivity_pathwise(model_noX, mediation_obj_noX, confound_ix, rho_seq, 1)
+
+confound_ix |>
+    left_join(sensitivity_path) |>
+    ggplot(aes(rho, indirect_effect, group = contrast)) +
+    geom_hline(yintercept = 0, linetype = 3, linewidth = 1) +
+    geom_vline(xintercept = 0, linetype = 3, linewidth = 1) +
+    geom_line(linewidth = 2) +
+    labs(
+        x = expression("Confounding parameter"~ rho),
+        y = "Estimated Indirect Effect"
+    ) +
+    theme(
+        axis.title = element_text(size = 16),
+        strip.text = element_text(size = 14)
+    ) +
+    facet_wrap(
+        reorder(outcome, indirect_effect) ~ reorder(mediator, indirect_effect),
+        scales = "free_y"
+    )
+
+
+```
+
+
 
 
